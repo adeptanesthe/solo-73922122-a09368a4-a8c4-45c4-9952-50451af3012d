@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>操作失败 · Rollup 提现演练台</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header><h1>操作失败</h1></header>
+<main>
+  <section class="panel">
+    <p class="flash bad">{{ error }}</p>
+    <p class="hint">错误代码：<code>{{ code }}</code>。账面未被修改。</p>
+    <p><a href="{{ url_for('index') }}">返回演练台</a></p>
+  </section>
+</main>
+</body>
+</html>

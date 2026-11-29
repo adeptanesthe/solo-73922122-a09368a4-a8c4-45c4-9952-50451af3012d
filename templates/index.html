@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Rollup 提现演练台</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header>
+  <h1>Rollup 提现演练台</h1>
+  <p class="sub">
+    离线环境 · 合成 L1 块高 <strong id="chain-height">{{ snapshot.height }}</strong>
+    · 提现等待期 <strong>{{ snapshot.withdrawal_delay }}</strong> 个 L1 块
+  </p>
+  <p class="sub">当前可付款 {{ snapshot.batches | selectattr('payable') | list | length }} 批
+    · 待决挑战 {{ snapshot.batches | map(attribute='challenges') | map('selectattr','status','equalto','pending') | map('list') | map('length') | sum }}</p>
+</header>
+
+{% with messages = get_flashed_messages(with_categories=true) %}
+  {% for category, message in messages %}
+    <div class="flash {{ category }}">{{ message }}</div>
+  {% endfor %}
+{% endwith %}
+
+<main>
+  <section class="panel">
+    <h2>1. 推进合成块高</h2>
+    <form method="post" action="{{ url_for('page_advance') }}">
+      <label>新高度
+        <input type="number" name="height" min="{{ snapshot.height + 1 }}"
+               value="{{ snapshot.height + 1 }}" required>
+      </label>
+      <button type="submit">推进</button>
+    </form>
+    <p class="hint">高度只能增大；每批在“追加时的高度 + 5”到期。</p>
+  </section>
+
+  <section class="panel">
+    <h2>2. 追加批次</h2>
+    <form method="post" action="{{ url_for('page_append') }}">
+      <label>提现号
+        <input type="text" name="withdrawal_id" maxlength="64"
+               placeholder="w-001" pattern="[A-Za-z0-9][A-Za-z0-9._:\-]{0,63}" required>
+      </label>
+      <label>收款地址
+        <input type="text" name="address" placeholder="0x" pattern="0x[0-9a-fA-F]{40}"
+               title="0x 开头的 40 位十六进制地址" required>
+      </label>
+      <label>金额（代币最小单位，正整数）
+        <input type="text" name="amount" inputmode="numeric" pattern="[1-9][0-9]*"
+               placeholder="1000000000000000000" required>
+      </label>
+      <button type="submit">追加</button>
+    </form>
+    <p class="hint">批次编号由系统按顺序生成且唯一；有效批次中提现号不得重复。</p>
+  </section>
+
+  <section class="panel">
+    <h2>3. 挑战</h2>
+    {% set open_batches = snapshot.batches | selectattr('status', 'equalto', 'active') | list %}
+    {% if open_batches %}
+    <form method="post" action="{{ url_for('page_open_challenge') }}">
+      <label>批次
+        <select name="batch_id">
+          {% for b in open_batches %}
+            <option value="{{ b.batch_id }}" {% if b.due %}disabled{% endif %}>
+              #{{ b.batch_id }} · 高度 {{ b.height }} · 到期 {{ b.due_height }}
+              {% if b.due %}（已到期）{% endif %}
+            </option>
+          {% endfor %}
+        </select>
+      </label>
+      <label>理由（可选）
+        <input type="text" name="reason" maxlength="500">
+      </label>
+      <button type="submit">提出挑战</button>
+    </form>
+    {% else %}
+      <p class="hint">暂无有效批次。</p>
+    {% endif %}
+    <p class="hint">到期前可挑战；挑战待决期间，本批及后续批次暂停付款。</p>
+
+    {% set pending = [] %}
+    {% for b in snapshot.batches %}{% for c in b.challenges %}{% if c.status == 'pending' %}{% set _ = pending.append((b, c)) %}{% endif %}{% endfor %}{% endfor %}
+    {% if pending %}
+    <ul class="challenge-list">
+      {% for b, c in pending %}
+      <li>
+        批次 #{{ b.batch_id }} 挑战 #{{ c.id }}
+        {% if c.reason %}<span class="muted">（{{ c.reason }}）</span>{% endif %}
+        <form method="post" action="{{ url_for('page_resolve_challenge', challenge_id=c.id) }}" class="inline">
+          <button name="verdict" value="rejected" class="secondary">驳回</button>
+          <button name="verdict" value="upheld" class="danger">成立（截断）</button>
+        </form>
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+  </section>
+
+  <section class="panel">
+    <h2>4. 载入样例</h2>
+    <form method="post" action="{{ url_for('page_load_sample') }}">
+      <button type="submit">载入内置样例</button>
+    </form>
+    <p class="hint">内置样例 <code>samples/sample_batches.json</code> 从高度 0 开始，适合在新库上载入；样例起始高度低于当前高度时会被拒绝。</p>
+  </section>
+</main>
+
+{% set payable = snapshot.batches | selectattr('payable') | list %}
+<section class="pay-panel">
+  <h2>待付款（已到期、未暂停）</h2>
+  {% if payable %}
+  <table>
+    <thead>
+      <tr><th>批次</th><th>提现号</th><th>金额（最小单位）</th><th>收款地址</th><th>到期高度</th><th>付款</th></tr>
+    </thead>
+    <tbody>
+      {% for b in payable %}
+        {% for w in b.withdrawals if w.live and not w.receipt %}
+        <tr>
+          <td>#{{ b.batch_id }}</td>
+          <td><code>{{ w.withdrawal_id }}</code></td>
+          <td class="num">{{ w.amount }}</td>
+          <td><code class="addr">{{ w.address }}</code></td>
+          <td>{{ b.due_height }}（当前 {{ snapshot.height }}）</td>
+          <td>
+            <form method="post" action="{{ url_for('page_pay') }}" class="inline">
+              <input type="hidden" name="batch_id" value="{{ b.batch_id }}">
+              <input type="hidden" name="withdrawal_id" value="{{ w.withdrawal_id }}">
+              <input type="hidden" name="seen_batch" value="{{ b.batch_id }}">
+              <button type="submit">模拟付款</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="hint">当前没有可付款的提现。</p>
+  {% endif %}
+</section>
+
+<section class="panel wide">
+  <h2>批次总览</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>批次</th><th>打包高度</th><th>到期高度</th><th>状态</th>
+        <th>提现号</th><th>金额</th><th>收款地址</th><th>付款状态</th><th>挑战</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for b in snapshot.batches | reverse %}
+        {% for w in b.withdrawals %}
+        <tr class="{{ 'truncated' if b.status == 'truncated' else '' }}">
+          <td>#{{ b.batch_id }}</td>
+          <td>{{ b.height }}</td>
+          <td>{{ b.due_height }}{% if b.due %} <span class="tag due">已到期</span>{% endif %}</td>
+          <td>
+            {% if b.status == 'truncated' %}<span class="tag bad">已截断</span>
+            {% elif b.paused %}<span class="tag warn">暂停</span>
+            {% elif b.payable %}<span class="tag ok">可付款</span>
+            {% elif b.due %}<span class="tag muted">到期但不可付</span>
+            {% else %}<span class="tag">等待中</span>{% endif %}
+          </td>
+          <td><code>{{ w.withdrawal_id }}</code>{% if not w.live %} <span class="muted">（已撤下）</span>{% endif %}</td>
+          <td class="num">{{ w.amount }}</td>
+          <td><code class="addr">{{ w.address }}</code></td>
+          <td>
+            {% if w.receipt %}
+              <span class="tag ok">已付款</span><br>
+              <code class="small">{{ w.receipt.txid }}</code>
+            {% elif not w.live %}
+              <span class="muted">未付款 · 待重报</span>
+            {% else %}
+              <span class="muted">未付款</span>
+            {% endif %}
+          </td>
+          <td>
+            {% for c in b.challenges %}
+              <div class="small">#{{ c.id }} {{ c.status }}{% if c.reason %} · {{ c.reason }}{% endif %}</div>
+            {% else %}
+              <span class="muted">—</span>
+            {% endfor %}
+          </td>
+        </tr>
+        {% else %}
+        <tr class="{{ 'truncated' if b.status == 'truncated' else '' }}">
+          <td>#{{ b.batch_id }}</td><td>{{ b.height }}</td><td>{{ b.due_height }}</td>
+          <td><span class="tag bad">已截断</span></td>
+          <td colspan="5" class="muted">（无有效提现）</td>
+        </tr>
+        {% endfor %}
+      {% else %}
+        <tr><td colspan="9" class="muted">还没有批次。</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section class="panel wide">
+  <h2>回执</h2>
+  {% if snapshot.receipts %}
+  <table>
+    <thead><tr><th>提现号</th><th>批次</th><th>金额</th><th>收款地址</th><th>交易号</th><th>高度</th><th>时间</th></tr></thead>
+    <tbody>
+      {% for r in snapshot.receipts %}
+      <tr>
+        <td><code>{{ r.withdrawal_id }}</code></td>
+        <td>#{{ r.batch_id }}</td>
+        <td class="num">{{ r.amount }}</td>
+        <td><code class="addr">{{ r.address }}</code></td>
+        <td><code>{{ r.txid }}</code></td>
+        <td>{{ r.height }}</td>
+        <td class="small">{{ r.created_at }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="hint">尚无回执。</p>
+  {% endif %}
+</section>
+
+<section class="panel wide">
+  <h2>操作日志</h2>
+  <ul class="events">
+    {% for e in snapshot.events %}
+      <li><span class="small muted">{{ e.at }}</span> <span class="tag">{{ e.kind }}</span> {{ e.message }}</li>
+    {% else %}
+      <li class="muted">暂无记录。</li>
+    {% endfor %}
+  </ul>
+</section>
+</body>
+</html>
