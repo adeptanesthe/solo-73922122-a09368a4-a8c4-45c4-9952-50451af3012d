@@ -71,6 +71,10 @@ th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line
 th { color: var(--muted); font-weight: 600; background: #fafcfe; }
 tr.truncated td { color: #9aa4af; text-decoration: line-through; }
 tr.truncated td .tag { text-decoration: none; }
+tr.adv-repaid td .tag, .tag.adv { white-space: nowrap; }
+tr.adv-awaiting_rereport td:first-child .tag { background: #fbe4e5; color: var(--bad); }
+tr.adv-pending td:first-child .tag { background: #fbf0d8; color: var(--warn); }
+tr.adv-repaid td:first-child .tag { background: #e3f4ea; color: var(--ok); }
 code { font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; font-size: 0.92em; }
 code.addr { word-break: break-all; }
 .num { font-variant-numeric: tabular-nums; }

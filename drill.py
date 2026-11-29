@@ -193,6 +193,26 @@ CREATE TABLE IF NOT EXISTS receipts (
 
 CREATE INDEX IF NOT EXISTS ix_receipts_withdrawal ON receipts(withdrawal_id);
 
+-- Advances ("垫款"): while a withdrawal is still in the challenge window, an
+-- operator can pay part of it out of an advance account.  At most one advance
+-- per withdrawal id, across truncations and re-reports; rows survive even
+-- when the original batch is truncated.
+CREATE TABLE IF NOT EXISTS advances (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    withdrawal_id     TEXT    NOT NULL UNIQUE,
+    batch_id          INTEGER NOT NULL,
+    withdrawal_row    INTEGER NOT NULL REFERENCES withdrawals(id),
+    original_address  TEXT    NOT NULL,
+    original_amount   TEXT    NOT NULL,
+    advance_address   TEXT    NOT NULL,
+    advance_amount    TEXT    NOT NULL,
+    txid              TEXT    NOT NULL UNIQUE,
+    height            INTEGER NOT NULL,
+    created_at        TEXT    NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS ix_advances_withdrawal ON advances(withdrawal_id);
+
 CREATE TABLE IF NOT EXISTS events (
     id      INTEGER PRIMARY KEY AUTOINCREMENT,
     at      TEXT NOT NULL,
@@ -285,6 +305,27 @@ class Store:
         ).fetchone()
         return int(row["batch_id"]) if row else None
 
+    @staticmethod
+    def _check_rereport_matches_advance(
+        conn: sqlite3.Connection, wid: str, addr: str, amt: int
+    ) -> None:
+        """A re-reported id that already has an advance must keep the original
+        payee address and withdrawal amount.  A mismatch raises and, because
+        every caller runs inside one transaction, the whole request (or the
+        whole sample import) is rolled back and the ledger is untouched.
+        """
+        adv = conn.execute(
+            "SELECT * FROM advances WHERE withdrawal_id = ?", (wid,)
+        ).fetchone()
+        if adv is None:
+            return
+        if addr != adv["original_address"] or str(amt) != adv["original_amount"]:
+            raise Conflict(
+                f"提现号 {wid} 已有垫款，重报必须沿用垫付时的原收款地址 "
+                f"{adv['original_address']} 和原提现额 {adv['original_amount']}",
+                code="rereport_mismatch",
+            )
+
     # -- chain ------------------------------------------------------------
     def chain_height(self) -> int:
         with self.read() as conn:
@@ -335,6 +376,7 @@ class Store:
                 raise Conflict(
                     f"提现号 {wid} 在有效批次中已存在", code="duplicate_withdrawal"
                 )
+            self._check_rereport_matches_advance(conn, wid, addr, amt)
             result = self._insert_batch(conn, wid, addr, amt, height)
             self._event(
                 conn,
@@ -395,6 +437,8 @@ class Store:
                     raise Conflict(
                         f"提现号 {wid} 在有效批次中已存在", code="duplicate_withdrawal"
                     )
+            for height, wid, addr, amt in prepared:
+                self._check_rereport_matches_advance(conn, wid, addr, amt)
             created = []
             for height, wid, addr, amt in prepared:
                 if height > head:
@@ -513,6 +557,104 @@ class Store:
                 "truncated_withdrawals": removed,
             }
 
+    # -- advances ---------------------------------------------------------
+    def advance_pay(
+        self,
+        batch_id: Any,
+        withdrawal_id: Any,
+        advance_address: Any,
+        advance_amount: Any,
+    ) -> dict:
+        """Pay part of a still-challengeable withdrawal from an advance account.
+
+        Eligibility mirrors the "valid, not paused, not yet due" rule for the
+        batch: the batch must be active with no pending challenge at or before
+        it, and the chain head must still be below the batch's due height.
+        The advance amount is a positive integer in token base units and must
+        be strictly smaller than the withdrawal amount.  Repeating the request
+        for a withdrawal that already has an advance returns the original
+        advance receipt (same ``txid``) and writes nothing.
+        """
+        batch_id = parse_height(batch_id)
+        wid = normalise_withdrawal_id(withdrawal_id)
+        adv_addr = normalise_address(advance_address)
+        adv_amt = parse_amount(advance_amount)
+
+        with self.write() as conn:
+            # Idempotency: same withdrawal id is advanced at most once and a
+            # replay of the original request returns its original credential.
+            prior = conn.execute(
+                "SELECT * FROM advances WHERE withdrawal_id = ?", (wid,)
+            ).fetchone()
+            if prior is not None:
+                return dict(prior)
+
+            chain = self.height(conn)
+            batch = conn.execute(
+                "SELECT * FROM batches WHERE id = ?", (batch_id,)
+            ).fetchone()
+            if batch is None or batch["status"] != "active":
+                raise Conflict(
+                    f"批次 #{batch_id} 已失效或不存在，无法垫付", code="batch_not_active"
+                )
+            pending = conn.execute(
+                """SELECT c.id, c.batch_id FROM challenges c
+                   JOIN batches b ON b.id = c.batch_id
+                   WHERE c.status = 'pending' AND b.status = 'active'
+                     AND b.id <= ?
+                   ORDER BY c.id LIMIT 1""",
+                (batch_id,),
+            ).fetchone()
+            if pending:
+                raise NotReady(
+                    f"批次 #{pending['batch_id']} 有挑战 #{pending['id']} 待决，"
+                    "本批及后续批次暂停，无法垫付",
+                    code="challenge_pending",
+                )
+            w = conn.execute(
+                "SELECT * FROM withdrawals WHERE batch_id = ? AND withdrawal_id = ?",
+                (batch_id, wid),
+            ).fetchone()
+            if w is None or not w["live"]:
+                raise NotFound(f"批次 #{batch_id} 中不存在有效提现号 {wid}")
+            if w["paid_tx"] is not None:
+                raise Conflict(
+                    f"提现号 {wid} 已付款，不能再垫付", code="already_paid"
+                )
+            due = int(batch["height"]) + WITHDRAWAL_DELAY
+            if chain >= due:
+                raise Conflict(
+                    f"批次 #{batch_id} 已到到期高度 {due}，无需垫款，走正常付款",
+                    code="advance_too_late",
+                )
+            total = int(w["amount"])
+            if adv_amt >= total:
+                raise DrillError(
+                    f"垫款金额必须低于提现额 {total}（代币最小单位正整数）",
+                    code="advance_amount_too_large",
+                )
+
+            txid = "adv-" + os.urandom(8).hex()
+            now = utcnow()
+            cur = conn.execute(
+                """INSERT INTO advances(withdrawal_id, batch_id, withdrawal_row,
+                                        original_address, original_amount,
+                                        advance_address, advance_amount,
+                                        txid, height, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (wid, batch_id, w["id"], w["address"], w["amount"],
+                 adv_addr, str(adv_amt), txid, chain, now),
+            )
+            self._event(
+                conn, "advance",
+                f"提现 {wid} 垫付 {adv_amt}（提现额 {total}）→ {adv_addr}，"
+                f"凭据 {txid}（批次 #{batch_id}，高度 {chain}）",
+            )
+            return dict(
+                conn.execute("SELECT * FROM advances WHERE id = ?", (cur.lastrowid,))
+                .fetchone()
+            )
+
     # -- payments ---------------------------------------------------------
     def pay(self, batch_id: Any, withdrawal_id: Any, seen_batch: Any) -> dict:
         """Pay a withdrawal after checking the batch number shown on the page.
@@ -559,7 +701,11 @@ class Store:
                 (wid,),
             ).fetchone()
             if prior is not None:
-                return dict(prior)
+                replay = dict(prior)
+                replay["advance_repay"] = conn.execute(
+                    "SELECT 1 FROM advances WHERE withdrawal_id = ?", (wid,)
+                ).fetchone() is not None
+                return replay
 
             pending = conn.execute(
                 """SELECT c.id, c.batch_id FROM challenges c
@@ -581,6 +727,14 @@ class Store:
                     f"批次 #{batch_id} 尚未到期（高度 {chain}/{due}）", code="not_due"
                 )
 
+            # If the withdrawal was advanced, the simulated payout settles the
+            # full withdrawal amount to the advance account (the original
+            # payee was already covered out of the advance fund).
+            adv = conn.execute(
+                "SELECT * FROM advances WHERE withdrawal_id = ?", (wid,)
+            ).fetchone()
+            pay_address = adv["advance_address"] if adv is not None else w["address"]
+
             txid = "tx-" + os.urandom(8).hex()
             conn.execute(
                 """UPDATE withdrawals SET paid_tx = ?, paid_at = ?, paid_height = ?
@@ -591,19 +745,59 @@ class Store:
                 """INSERT INTO receipts(withdrawal_row, withdrawal_id, batch_id, amount,
                                          address, txid, height, created_at)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (w["id"], wid, batch_id, w["amount"], w["address"], txid, chain, utcnow()),
+                (w["id"], wid, batch_id, w["amount"], pay_address, txid, chain, utcnow()),
             )
-            self._event(conn, "pay", f"提现 {wid} 付款成功 {txid}（批次 #{batch_id}）")
-            return dict(
+            if adv is not None:
+                self._event(
+                    conn, "pay",
+                    f"提现 {wid} 到期回款：全额 {w['amount']} 结给垫付方 {pay_address}，"
+                    f"垫款凭据 {adv['txid']} 已回款（批次 #{batch_id}，{txid}）",
+                )
+            else:
+                self._event(conn, "pay", f"提现 {wid} 付款成功 {txid}（批次 #{batch_id}）")
+            receipt = dict(
                 conn.execute(
                     "SELECT * FROM receipts WHERE withdrawal_row = ?", (w["id"],)
                 ).fetchone()
             )
+            receipt["advance_repay"] = adv is not None
+            return receipt
 
     # -- views ------------------------------------------------------------
+    @staticmethod
+    def _advance_status(conn: sqlite3.Connection, adv: sqlite3.Row,
+                        w: Optional[sqlite3.Row] = None) -> str:
+        """One of: repaid (已回款), pending (待回款), awaiting_rereport (等重报).
+
+        Repayment is a global fact per withdrawal id (the receipt always
+        exists once the full amount settles), so it is checked across all
+        receipts rather than only the row the caller happens to pass in —
+        an old truncated row must not read as "awaiting re-report" after the
+        re-reported withdrawal has been repaid.
+        """
+        paid = conn.execute(
+            "SELECT 1 FROM receipts WHERE withdrawal_id = ?",
+            (adv["withdrawal_id"],),
+        ).fetchone() is not None
+        if paid:
+            return "repaid"
+        if w is not None and w["paid_tx"] is not None:
+            return "repaid"
+        live = conn.execute(
+            """SELECT 1 FROM withdrawals ww JOIN batches bb ON bb.id = ww.batch_id
+               WHERE ww.withdrawal_id = ? AND bb.status = 'active'
+                 AND ww.live = 1 AND ww.paid_tx IS NULL""",
+            (adv["withdrawal_id"],),
+        ).fetchone()
+        return "pending" if live is not None else "awaiting_rereport"
+
     def snapshot(self) -> dict:
         with self.read() as conn:
             height = self.height(conn)
+            advance_rows = conn.execute(
+                "SELECT * FROM advances ORDER BY id"
+            ).fetchall()
+            advance_by_id = {a["withdrawal_id"]: a for a in advance_rows}
             batches = []
             for b in conn.execute("SELECT * FROM batches ORDER BY id").fetchall():
                 due = int(b["height"]) + WITHDRAWAL_DELAY
@@ -615,6 +809,7 @@ class Store:
                     receipt = conn.execute(
                         "SELECT * FROM receipts WHERE withdrawal_row = ?", (w["id"],)
                     ).fetchone()
+                    adv = advance_by_id.get(w["withdrawal_id"])
                     withdrawals.append(
                         {
                             "withdrawal_id": w["withdrawal_id"],
@@ -625,6 +820,10 @@ class Store:
                             "paid_at": w["paid_at"],
                             "paid_height": w["paid_height"],
                             "receipt": dict(receipt) if receipt else None,
+                            "has_advance": adv is not None,
+                            "advance_status": (
+                                self._advance_status(conn, adv, w) if adv else None
+                            ),
                         }
                     )
                 challenges = [
@@ -664,12 +863,20 @@ class Store:
                         "challenges": challenges,
                     }
                 )
-            receipts = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT * FROM receipts ORDER BY id DESC"
-                ).fetchall()
-            ]
+            receipts = []
+            for r in conn.execute(
+                "SELECT * FROM receipts ORDER BY id DESC"
+            ).fetchall():
+                item = dict(r)
+                item["advance_repay"] = r["withdrawal_id"] in advance_by_id
+                receipts.append(item)
+            advances = []
+            for a in advance_rows:
+                item = dict(a)
+                item["status"] = self._advance_status(conn, a)
+                current_batch = self._live_batch_for(conn, a["withdrawal_id"])
+                item["current_batch_id"] = current_batch
+                advances.append(item)
             events = [
                 dict(e)
                 for e in conn.execute(
@@ -681,5 +888,6 @@ class Store:
                 "withdrawal_delay": WITHDRAWAL_DELAY,
                 "batches": batches,
                 "receipts": receipts,
+                "advances": advances,
                 "events": events,
             }

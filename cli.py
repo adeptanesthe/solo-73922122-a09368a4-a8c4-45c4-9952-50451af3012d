@@ -37,6 +37,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("batch_id", type=int)
     p.add_argument("withdrawal_id")
     p.add_argument("seen_batch", type=int)
+    p = sub.add_parser("advance-pay")
+    p.add_argument("batch_id", type=int)
+    p.add_argument("withdrawal_id")
+    p.add_argument("advance_address")
+    p.add_argument("advance_amount")
     p = sub.add_parser("import-sample")
     p.add_argument("file")
 
@@ -56,6 +61,11 @@ def main(argv: list[str] | None = None) -> int:
             out = store.resolve_challenge(args.challenge_id, args.verdict == "upheld")
         elif args.command == "pay":
             out = store.pay(args.batch_id, args.withdrawal_id, args.seen_batch)
+        elif args.command == "advance-pay":
+            out = store.advance_pay(
+                args.batch_id, args.withdrawal_id,
+                args.advance_address, args.advance_amount,
+            )
         elif args.command == "import-sample":
             with open(args.file, encoding="utf-8") as fh:
                 out = store.import_batches(json.load(fh))

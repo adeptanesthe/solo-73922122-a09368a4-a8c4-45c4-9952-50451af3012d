@@ -100,11 +100,50 @@
   </section>
 
   <section class="panel">
-    <h2>4. 载入样例</h2>
+    <h2>4. 垫付（挑战期内先行付款给原收款人）</h2>
+    {% set advanceable = snapshot.batches | selectattr('status', 'equalto', 'active')
+      | rejectattr('paused') | rejectattr('due') | list %}
+    {% set advanceable = advanceable | selectattr('withdrawals') | list %}
+    {% if advanceable %}
+    <form method="post" action="{{ url_for('page_advance_pay') }}">
+      <label>批次 / 提现
+        <select name="batch_id" id="advance-batch" required>
+          {% for b in advanceable %}
+            {% for w in b.withdrawals if w.live and not w.receipt and not w.has_advance %}
+            <option value="{{ b.batch_id }}" data-wid="{{ w.withdrawal_id }}">
+              #{{ b.batch_id }} · {{ w.withdrawal_id }} · 提现额 {{ w.amount }}
+              · 高度 {{ b.height }}/{{ b.due_height }}
+            </option>
+            {% endfor %}
+          {% endfor %}
+        </select>
+      </label>
+      <label>提现号（核对）
+        <input type="text" name="withdrawal_id" id="advance-wid" maxlength="64"
+               pattern="[A-Za-z0-9][A-Za-z0-9._:\-]{0,63}" placeholder="w-001" required>
+      </label>
+      <label>垫付方地址
+        <input type="text" name="advance_address" placeholder="0x"
+               pattern="0x[0-9a-fA-F]{40}" title="0x 开头的 40 位十六进制地址" required>
+      </label>
+      <label>垫款金额（最小单位正整数，须低于提现额）
+        <input type="text" name="advance_amount" inputmode="numeric"
+               pattern="[1-9][0-9]*" placeholder="500000" required>
+      </label>
+      <button type="submit">垫付</button>
+    </form>
+    {% else %}
+      <p class="hint">暂无可垫付批次（需要有效、未暂停且尚未到期的批次）。</p>
+    {% endif %}
+    <p class="hint">同一提现号只垫付一次；批次被截断后垫款保留，重报沿用原收款地址与提现额。</p>
+  </section>
+
+  <section class="panel">
+    <h2>5. 载入样例</h2>
     <form method="post" action="{{ url_for('page_load_sample') }}">
       <button type="submit">载入内置样例</button>
     </form>
-    <p class="hint">内置样例 <code>samples/sample_batches.json</code> 从高度 0 开始，适合在新库上载入；样例起始高度低于当前高度时会被拒绝。</p>
+    <p class="hint">内置样例 <code>samples/sample_batches.json</code> 从高度 0 开始，适合在新库上载入；样例起始高度低于当前高度时会被拒绝。含垫款的提现号重报若与原地址/金额不符，整次导入退回。</p>
   </section>
 </main>
 
@@ -114,16 +153,26 @@
   {% if payable %}
   <table>
     <thead>
-      <tr><th>批次</th><th>提现号</th><th>金额（最小单位）</th><th>收款地址</th><th>到期高度</th><th>付款</th></tr>
+      <tr><th>批次</th><th>提现号</th><th>金额（最小单位）</th><th>实际收款地址</th><th>到期高度</th><th>付款</th></tr>
     </thead>
     <tbody>
       {% for b in payable %}
         {% for w in b.withdrawals if w.live and not w.receipt %}
         <tr>
           <td>#{{ b.batch_id }}</td>
-          <td><code>{{ w.withdrawal_id }}</code></td>
+          <td><code>{{ w.withdrawal_id }}</code>
+            {% if w.has_advance %}<br><span class="tag warn">有垫款·回款给垫付方</span>{% endif %}
+          </td>
           <td class="num">{{ w.amount }}</td>
-          <td><code class="addr">{{ w.address }}</code></td>
+          <td>
+            {% if w.has_advance %}
+              {% set adv = snapshot.advances | selectattr('withdrawal_id', 'equalto', w.withdrawal_id) | first %}
+              <code class="addr">{{ adv.advance_address }}</code>
+              <div class="small muted">垫付方（原收款人 {{ w.address }} 已由垫款覆盖）</div>
+            {% else %}
+              <code class="addr">{{ w.address }}</code>
+            {% endif %}
+          </td>
           <td>{{ b.due_height }}（当前 {{ snapshot.height }}）</td>
           <td>
             <form method="post" action="{{ url_for('page_pay') }}" class="inline">
@@ -140,6 +189,44 @@
   </table>
   {% else %}
   <p class="hint">当前没有可付款的提现。</p>
+  {% endif %}
+</section>
+
+<section class="panel wide">
+  <h2>垫款台账</h2>
+  {% if snapshot.advances %}
+  <table>
+    <thead>
+      <tr>
+        <th>状态</th><th>提现号</th><th>原批次</th><th>当前批次</th>
+        <th>原收款人</th><th>提现额</th><th>垫付方地址</th><th>垫款金额</th>
+        <th>垫款凭据</th><th>垫付高度</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for a in snapshot.advances | reverse %}
+      <tr class="adv-{{ a.status }}">
+        <td>
+          {% if a.status == 'repaid' %}<span class="tag ok">已回款</span>
+          {% elif a.status == 'pending' %}<span class="tag warn">待回款</span>
+          {% else %}<span class="tag bad">等重报</span>{% endif %}
+        </td>
+        <td><code>{{ a.withdrawal_id }}</code></td>
+        <td>#{{ a.batch_id }}</td>
+        <td>{% if a.current_batch_id %}#{{ a.current_batch_id }}
+            {% else %}<span class="muted">待重报</span>{% endif %}</td>
+        <td><code class="addr">{{ a.original_address }}</code></td>
+        <td class="num">{{ a.original_amount }}</td>
+        <td><code class="addr">{{ a.advance_address }}</code></td>
+        <td class="num">{{ a.advance_amount }}</td>
+        <td><code class="small">{{ a.txid }}</code></td>
+        <td>{{ a.height }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="hint">尚无垫款。垫付发生在挑战期内：等重报＝原批次已截断、等待重报；待回款＝重报后等待到期付款；已回款＝到期全额已结给垫付方。</p>
   {% endif %}
 </section>
 
@@ -173,6 +260,14 @@
             {% if w.receipt %}
               <span class="tag ok">已付款</span><br>
               <code class="small">{{ w.receipt.txid }}</code>
+            {% elif w.has_advance %}
+              {% if w.advance_status == 'awaiting_rereport' %}
+                <span class="tag bad">垫款·等重报</span>
+              {% elif w.advance_status == 'pending' %}
+                <span class="tag warn">垫款·待回款</span>
+              {% else %}
+                <span class="tag ok">垫款·已回款</span>
+              {% endif %}
             {% elif not w.live %}
               <span class="muted">未付款 · 待重报</span>
             {% else %}
@@ -205,11 +300,13 @@
   <h2>回执</h2>
   {% if snapshot.receipts %}
   <table>
-    <thead><tr><th>提现号</th><th>批次</th><th>金额</th><th>收款地址</th><th>交易号</th><th>高度</th><th>时间</th></tr></thead>
+    <thead><tr><th>提现号</th><th>批次</th><th>金额</th><th>实际收款地址</th><th>交易号</th><th>高度</th><th>时间</th></tr></thead>
     <tbody>
       {% for r in snapshot.receipts %}
       <tr>
-        <td><code>{{ r.withdrawal_id }}</code></td>
+        <td><code>{{ r.withdrawal_id }}</code>
+          {% if r.advance_repay %}<br><span class="tag warn">垫款回款</span>{% endif %}
+        </td>
         <td>#{{ r.batch_id }}</td>
         <td class="num">{{ r.amount }}</td>
         <td><code class="addr">{{ r.address }}</code></td>
@@ -235,5 +332,19 @@
     {% endfor %}
   </ul>
 </section>
+<script>
+  // Keep the advance form's withdrawal id in sync with the chosen batch.
+  (function () {
+    var sel = document.getElementById('advance-batch');
+    var wid = document.getElementById('advance-wid');
+    if (!sel || !wid) return;
+    function sync() {
+      var opt = sel.options[sel.selectedIndex];
+      if (opt && opt.dataset.wid) wid.value = opt.dataset.wid;
+    }
+    sel.addEventListener('change', sync);
+    sync();
+  })();
+</script>
 </body>
 </html>

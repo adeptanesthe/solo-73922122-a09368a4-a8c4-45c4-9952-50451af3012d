@@ -117,6 +117,20 @@ def create_app(db_path: str | None = None) -> Flask:
             f"付款完成：{receipt['withdrawal_id']} → {receipt['txid']}。",
         )
 
+    def do_advance_pay():
+        data = payload()
+        advance = store.advance_pay(
+            data.get("batch_id"),
+            data.get("withdrawal_id"),
+            data.get("advance_address"),
+            data.get("advance_amount"),
+        )
+        return ok(
+            {"advance": advance},
+            f"垫付完成：{advance['withdrawal_id']} 垫付 {advance['advance_amount']}"
+            f" → {advance['advance_address']}，凭据 {advance['txid']}。",
+        )
+
     def do_load_sample():
         supplied = payload().get("sample")
         if supplied:
@@ -166,6 +180,10 @@ def create_app(db_path: str | None = None) -> Flask:
     def page_pay():
         return do_pay()
 
+    @app.post("/actions/advances")
+    def page_advance_pay():
+        return do_advance_pay()
+
     @app.post("/actions/samples/load")
     def page_load_sample():
         return do_load_sample()
@@ -190,6 +208,10 @@ def create_app(db_path: str | None = None) -> Flask:
     @app.post("/api/pay")
     def api_pay():
         return do_pay()
+
+    @app.post("/api/advances")
+    def api_advance_pay():
+        return do_advance_pay()
 
     @app.post("/api/samples/load")
     def api_load_sample():
